@@ -186,8 +186,16 @@ func acpImageBlock(ref string) (acpPromptBlock, error) {
 }
 
 func buildACPBlocks(chatReq chatCompletionRequest, opts agyOptions, cfg pluginConfig) ([]acpPromptBlock, []string, error) {
+	return buildACPBlocksWithBridge(chatReq, opts, cfg, nil)
+}
+
+func buildACPBlocksWithBridge(chatReq chatCompletionRequest, opts agyOptions, cfg pluginConfig, bridge *acpMCPBridge) ([]acpPromptBlock, []string, error) {
 	var attachments []acpPromptBlock
-	prompt, err := buildChatPromptWithAttachments(chatReq, opts.ConversationID, cfg.Workdir, false, &attachments)
+	compactLimit := 0
+	if cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction != promptActionError {
+		compactLimit = cfg.MaxPromptBytes
+	}
+	prompt, err := buildBudgetedACPPrompt(chatReq, opts.ConversationID, cfg.Workdir, compactLimit, &attachments, bridge)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -212,9 +220,19 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 		return agyResult{}, err
 	}
 	declared := declaredToolNames(req.Payload)
-	toolCalls, isToolCall := extractToolCalls(result.Response, len(declared) > 0)
-	toolCalls = normalizeToolCalls(toolCalls, declared)
-	plan.retainConv(conv, result.Response, toolCalls, isToolCall)
+	var toolCalls []openAIToolCall
+	var isToolCall bool
+	emittedProse := ""
+	if len(result.NativeToolCalls) > 0 {
+		toolCalls = normalizeToolCalls(result.NativeToolCalls, declared)
+		result.NativeToolCalls = toolCalls
+		isToolCall = true
+		emittedProse = result.Response
+	} else {
+		toolCalls, isToolCall = extractToolCalls(result.Response, len(declared) > 0)
+		toolCalls = normalizeToolCalls(toolCalls, declared)
+	}
+	plan.retainConvWithProse(conv, result.Response, emittedProse, toolCalls, isToolCall)
 	return result, nil
 }
 
@@ -234,7 +252,9 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	var streamed strings.Builder
 	emittedLen := 0
 	isToolCallStream := false
-	toolDecisionPending := opts.HasTools
+	// When native MCP tool calling is active, prose streams immediately without buffering
+	// for bare JSON containers; we still guard against accidental ```tool_calls fences.
+	toolDecisionPending := opts.HasTools && !plan.useNativeMCP
 	onDelta := func(delta string) error {
 		streamed.WriteString(delta)
 		if toolDecisionPending {
@@ -249,8 +269,20 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		if isToolCallStream || toolDecisionPending {
 			return nil
 		}
-		pending := streamed.String()[emittedLen:]
-		emittedLen = streamed.Len()
+		full := streamed.String()
+		emitEnd := len(full)
+		if opts.HasTools {
+			var fenceHit bool
+			emitEnd, fenceHit = streamingToolFenceCut(full, emittedLen)
+			if fenceHit {
+				isToolCallStream = true
+			}
+		}
+		if emitEnd <= emittedLen {
+			return nil
+		}
+		pending := full[emittedLen:emitEnd]
+		emittedLen = emitEnd
 		return out.emit(map[string]any{"content": pending}, nil, nil)
 	}
 
@@ -268,7 +300,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 	out.stopKeepalive()
 	if kErr := out.keepaliveFailure(); kErr != nil {
 		if conv != nil {
-			safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
+			safeGo("closeConv", conv.close)
 		}
 		out.closeError(kErr)
 		return
@@ -283,10 +315,33 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 
 	fullResponse := nonEmpty(result.Response, streamed.String())
 	declared := declaredToolNames(req.Payload)
-	toolCalls, isToolCall := extractToolCalls(fullResponse, opts.HasTools)
-	toolCalls = normalizeToolCalls(toolCalls, declared)
-	isToolCall = isToolCall && opts.HasTools
-	plan.retainConv(conv, fullResponse, toolCalls, isToolCall)
+	var toolCalls []openAIToolCall
+	var isToolCall bool
+	if len(result.NativeToolCalls) > 0 {
+		toolCalls = normalizeToolCalls(result.NativeToolCalls, declared)
+		isToolCall = true
+		// Flush any trailing prose characters held back by fence-prefix lookahead before
+		// emitting the native tool call.
+		if streamed.Len() > emittedLen && !isToolCallStream {
+			if err := out.emit(map[string]any{"content": streamed.String()[emittedLen:]}, nil, nil); err != nil {
+				if conv != nil {
+					safeGo("closeConv", conv.close)
+				}
+				out.closeError(err)
+				return
+			}
+			emittedLen = streamed.Len()
+		}
+	} else {
+		toolCalls, isToolCall = extractToolCalls(fullResponse, opts.HasTools)
+		toolCalls = normalizeToolCalls(toolCalls, declared)
+		isToolCall = isToolCall && opts.HasTools
+	}
+	emittedProse := ""
+	if emittedLen > 0 {
+		emittedProse = streamed.String()[:emittedLen]
+	}
+	plan.retainConvWithProse(conv, fullResponse, emittedProse, toolCalls, isToolCall)
 	if !isToolCall && strings.TrimSpace(fullResponse) == "" {
 		out.closeError(emptyResponseError())
 		return

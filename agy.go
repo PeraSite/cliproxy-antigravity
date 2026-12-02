@@ -30,13 +30,14 @@ type agyUsage struct {
 }
 
 type agyResult struct {
-	ConversationID  string   `json:"conversation_id"`
-	Status          string   `json:"status"`
-	Response        string   `json:"response"`
-	Error           string   `json:"error"`
-	DurationSeconds float64  `json:"duration_seconds"`
-	NumTurns        int      `json:"num_turns"`
-	Usage           agyUsage `json:"usage"`
+	ConversationID  string           `json:"conversation_id"`
+	Status          string           `json:"status"`
+	Response        string           `json:"response"`
+	Error           string           `json:"error"`
+	DurationSeconds float64          `json:"duration_seconds"`
+	NumTurns        int              `json:"num_turns"`
+	Usage           agyUsage         `json:"usage"`
+	NativeToolCalls []openAIToolCall `json:"-"`
 }
 
 type agyStreamEvent struct {
@@ -1544,8 +1545,20 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 					continue
 				}
 
-				pending := streamedText.String()[emittedLen:]
-				emittedLen = streamedText.Len()
+				full := streamedText.String()
+				emitEnd := len(full)
+				if opts.HasTools {
+					var fenceHit bool
+					emitEnd, fenceHit = streamingToolFenceCut(full, emittedLen)
+					if fenceHit {
+						isToolCallStream = true
+					}
+				}
+				if emitEnd <= emittedLen {
+					continue
+				}
+				pending := full[emittedLen:emitEnd]
+				emittedLen = emitEnd
 				if err := emit(map[string]any{"content": pending}, nil, nil); err != nil {
 					out.closeError(err)
 					killProcessTree(cmd)

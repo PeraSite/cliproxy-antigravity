@@ -105,6 +105,10 @@ func buildChatPromptFor(req chatCompletionRequest, convID, workdir string, stage
 // buildChatPromptWithAttachments renders the forwarded prompt and, when attachments
 // is non-nil (ACP mode), encodes image/audio/video/file blocks into *attachments.
 func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock) (string, error) {
+	return buildChatPromptWithBridge(req, convID, workdir, staged, attachments, nil)
+}
+
+func buildChatPromptWithBridge(req chatCompletionRequest, convID, workdir string, staged bool, attachments *[]acpPromptBlock, bridge *acpMCPBridge) (string, error) {
 	messages := req.Messages
 	if convID != "" {
 		// When resuming an existing conversation, only include messages after the last
@@ -134,16 +138,21 @@ func buildChatPromptWithAttachments(req chatCompletionRequest, convID, workdir s
 	if convID == "" {
 		b.WriteString("You are answering a request forwarded through an OpenAI-compatible chat-completions bridge to the official Antigravity CLI.\n")
 		b.WriteString("Follow the system and developer instructions in the conversation below, then answer the latest user request. Return only the assistant response.\n")
-		if staged {
+		switch {
+		case bridge != nil:
+			b.WriteString(bridgeReadPolicyMCP)
+		case staged:
 			b.WriteString(bridgeReadPolicyStaged)
-		} else {
+		default:
 			b.WriteString(bridgeReadPolicy)
 		}
 	}
 
 	// The client-tools contract goes first: agy caps the inline prompt and truncates
 	// from the tail, so a trailing instruction block is the first thing to be lost.
-	if len(req.Tools) > 0 {
+	if bridge != nil {
+		writeMCPToolInstruction(&b, bridge, req.ToolChoice)
+	} else if len(req.Tools) > 0 && !isToolChoiceNone(req.ToolChoice) {
 		writeToolInstruction(&b, req.Tools)
 	}
 
@@ -201,6 +210,7 @@ func writeToolInstruction(b *strings.Builder, tools []json.RawMessage) {
 	}
 	b.WriteString("\nIf a client tool call is needed, reply ONLY with a JSON block in this exact markdown code fence:\n")
 	b.WriteString("```tool_calls\n[\n  {\n    \"name\": \"tool_name\",\n    \"arguments\": { ... }\n  }\n]\n```\n")
+	b.WriteString("Use strictly valid JSON (RFC 8259) inside the block: double-escape backslashes (\\\\), escape interior double quotes (\\\"), and never use \\' or \\xNN escapes.\n")
 	b.WriteString("If no tool call is needed, provide your regular assistant response without the ```tool_calls code block.\n")
 	b.WriteString("Do not execute local commands for client tools; the client application will run them and return the result.\n\n")
 }
@@ -550,6 +560,15 @@ func payloadAfterFence(text string, start int) string {
 		if end := jsonValueEnd(body, brace); end > 0 {
 			return strings.TrimSpace(body[brace:end])
 		}
+		// If unescaped quotes prevented balanced JSON scanning, fall back to
+		// the closing fence so the JSON repair pass can still recover it.
+		tail := body[brace:]
+		if lastFence := strings.LastIndex(tail, "\n```"); lastFence > 0 {
+			return strings.TrimSpace(tail[:lastFence])
+		}
+		if lastFence := strings.LastIndex(tail, "```"); lastFence > 0 {
+			return strings.TrimSpace(tail[:lastFence])
+		}
 	}
 	return ""
 }
@@ -707,6 +726,219 @@ func normalizeToolCalls(calls []openAIToolCall, declared []string) []openAIToolC
 	return calls
 }
 
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// repairToolCallJSON fixes common non-RFC-8259 escapes models emit inside
+// fenced tool_calls JSON (such as \', \xNN, raw newlines/control chars, and
+// trailing commas) so fallback text-mode tool calls still parse cleanly.
+func repairToolCallJSON(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw) + 16)
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inString {
+			switch c {
+			case '"':
+				inString = false
+				b.WriteByte(c)
+			case '\\':
+				if i+1 >= len(raw) {
+					b.WriteString(`\\`)
+					continue
+				}
+				next := raw[i+1]
+				switch next {
+				case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+					b.WriteByte('\\')
+					b.WriteByte(next)
+					i++
+				case 'u':
+					if i+5 < len(raw) && isHexDigit(raw[i+2]) && isHexDigit(raw[i+3]) && isHexDigit(raw[i+4]) && isHexDigit(raw[i+5]) {
+						b.WriteString(raw[i : i+6])
+						i += 5
+					} else {
+						b.WriteString(`\\u`)
+						i++
+					}
+				case 'x':
+					if i+3 < len(raw) && isHexDigit(raw[i+2]) && isHexDigit(raw[i+3]) {
+						b.WriteString(`\u00`)
+						b.WriteByte(raw[i+2])
+						b.WriteByte(raw[i+3])
+						i += 3
+					} else {
+						b.WriteString(`\\x`)
+						i++
+					}
+				default:
+					// Preserve literal backslash for non-JSON escapes like \', \d, \s, \., \$
+					b.WriteString(`\\`)
+					b.WriteByte(next)
+					i++
+				}
+			case '\n':
+				b.WriteString(`\n`)
+			case '\r':
+				b.WriteString(`\r`)
+			case '\t':
+				b.WriteString(`\t`)
+			default:
+				if c < 0x20 {
+					fmt.Fprintf(&b, `\u%04x`, c)
+				} else {
+					b.WriteByte(c)
+				}
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			b.WriteByte(c)
+			continue
+		}
+		// Drop trailing commas before } or ] outside strings.
+		if c == ',' {
+			j := i + 1
+			for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\n' || raw[j] == '\r') {
+				j++
+			}
+			if j < len(raw) && (raw[j] == '}' || raw[j] == ']') {
+				continue
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// repairUnescapedQuotes escapes interior double quotes inside JSON string
+// literals when the quote is not followed by a valid JSON structural delimiter.
+func repairUnescapedQuotes(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw) + 32)
+	inString := false
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if escaped {
+			escaped = false
+			b.WriteByte(c)
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			b.WriteByte(c)
+			continue
+		}
+		if c == '"' {
+			j := i + 1
+			for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\n' || raw[j] == '\r') {
+				j++
+			}
+			isClosing := j >= len(raw)
+			if !isClosing {
+				switch raw[j] {
+				case ':', '}', ']':
+					isClosing = true
+				case ',':
+					// Comma only closes a string when followed by a valid next key/value/container.
+					k := j + 1
+					for k < len(raw) && (raw[k] == ' ' || raw[k] == '\t' || raw[k] == '\n' || raw[k] == '\r') {
+						k++
+					}
+					if k < len(raw) {
+						switch raw[k] {
+						case '"', '{', '[', '}', ']', '-', 't', 'f', 'n':
+							isClosing = true
+						default:
+							if raw[k] >= '0' && raw[k] <= '9' {
+								isClosing = true
+							}
+						}
+					}
+				}
+			}
+			if isClosing {
+				inString = false
+				b.WriteByte(c)
+			} else {
+				b.WriteString(`\"`)
+			}
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func unmarshalToolCallCandidates(block string) ([]toolCallCandidate, bool) {
+	tryParse := func(s string) ([]toolCallCandidate, bool) {
+		var arr []toolCallCandidate
+		if err := json.Unmarshal([]byte(s), &arr); err == nil && hasNamedToolCandidate(arr) {
+			return arr, true
+		}
+		var single toolCallCandidate
+		if err := json.Unmarshal([]byte(s), &single); err == nil && strings.TrimSpace(single.Name) != "" {
+			return []toolCallCandidate{single}, true
+		}
+		return nil, false
+	}
+	if candidates, ok := tryParse(block); ok {
+		return candidates, true
+	}
+	repaired := repairToolCallJSON(block)
+	if repaired != block {
+		if candidates, ok := tryParse(repaired); ok {
+			return candidates, true
+		}
+	}
+	quoted := repairUnescapedQuotes(repaired)
+	if quoted != repaired {
+		if candidates, ok := tryParse(quoted); ok {
+			return candidates, true
+		}
+	}
+	return nil, false
+}
+
+// streamingToolFenceCut computes how much of text[emittedLen:] is safe to emit
+// as normal content when client tools are declared. It stops before any
+// ```tool_calls fence (or a trailing partial prefix of that fence) so raw
+// tool_calls blocks after leading prose are never leaked to the client.
+func streamingToolFenceCut(text string, emittedLen int) (emitEnd int, fenceHit bool) {
+	const fence = "```tool_calls"
+	if emittedLen < 0 {
+		emittedLen = 0
+	}
+	if emittedLen > len(text) {
+		return len(text), false
+	}
+	tail := text[emittedLen:]
+	if idx := strings.Index(tail, fence); idx >= 0 {
+		return emittedLen + idx, true
+	}
+	maxCheck := len(fence) - 1
+	if len(tail) < maxCheck {
+		maxCheck = len(tail)
+	}
+	for n := maxCheck; n > 0; n-- {
+		if strings.HasSuffix(tail, fence[:n]) {
+			return len(text) - n, false
+		}
+	}
+	return len(text), false
+}
+
 func extractToolCalls(response string, allowBare bool) ([]openAIToolCall, bool) {
 	trimmed := strings.TrimSpace(response)
 
@@ -730,14 +962,8 @@ func extractToolCalls(response string, allowBare bool) ([]openAIToolCall, bool) 
 		if block == "" {
 			continue
 		}
-		var arr []toolCallCandidate
-		if err := json.Unmarshal([]byte(block), &arr); err == nil && hasNamedToolCandidate(arr) {
-			candidates = arr
-			break
-		}
-		var single toolCallCandidate
-		if errSingle := json.Unmarshal([]byte(block), &single); errSingle == nil && strings.TrimSpace(single.Name) != "" {
-			candidates = []toolCallCandidate{single}
+		if parsed, ok := unmarshalToolCallCandidates(block); ok {
+			candidates = parsed
 			break
 		}
 	}
@@ -855,8 +1081,15 @@ func estimateTokens(text string) int {
 
 func makeChatCompletion(requestedModel string, declared []string, result agyResult) ([]byte, error) {
 	model := displayModel(requestedModel)
-	toolCalls, isToolCall := extractToolCalls(result.Response, len(declared) > 0)
-	toolCalls = normalizeToolCalls(toolCalls, declared)
+	var toolCalls []openAIToolCall
+	var isToolCall bool
+	if len(result.NativeToolCalls) > 0 {
+		toolCalls = normalizeToolCalls(result.NativeToolCalls, declared)
+		isToolCall = true
+	} else {
+		toolCalls, isToolCall = extractToolCalls(result.Response, len(declared) > 0)
+		toolCalls = normalizeToolCalls(toolCalls, declared)
+	}
 	if !isToolCall && strings.TrimSpace(result.Response) == "" {
 		return nil, emptyResponseError()
 	}
@@ -865,9 +1098,13 @@ func makeChatCompletion(requestedModel string, declared []string, result agyResu
 	var finishReason string
 	if isToolCall {
 		finishReason = "tool_calls"
+		var content any = nil
+		if len(result.NativeToolCalls) > 0 && strings.TrimSpace(result.Response) != "" {
+			content = result.Response
+		}
 		message = map[string]any{
 			"role":       "assistant",
-			"content":    nil,
+			"content":    content,
 			"tool_calls": toolCalls,
 		}
 	} else {

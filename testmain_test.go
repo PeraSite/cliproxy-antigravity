@@ -8,6 +8,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("GO_WANT_FAKE_MCP_AGY") == "1" {
+		os.Exit(m.Run())
+	}
 	home, err := os.MkdirTemp("", "agy-test-home")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

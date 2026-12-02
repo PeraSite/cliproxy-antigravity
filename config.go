@@ -31,6 +31,7 @@ type pluginConfig struct {
 	MaxPromptAction         string
 	StreamKeepaliveInterval string
 	Mode                    string
+	NativeMCPTools          bool
 	ConvDebugFile           string
 	// AccountHome is the HOME given to agy for the account selected by CLIProxyAPI.
 	// It comes from the "home" field of the agy auth file, never from the plugin YAML.
@@ -47,6 +48,7 @@ func defaultConfig() pluginConfig {
 		MaxPromptAction:         promptActionStage,
 		StreamKeepaliveInterval: defaultStreamKeepalive,
 		Mode:                    modePrint,
+		NativeMCPTools:          true,
 	}
 }
 
@@ -63,7 +65,8 @@ const (
 // acpSettingsChanged reports a change that running resident agy processes cannot pick up.
 func acpSettingsChanged(a, b pluginConfig) bool {
 	return a.Mode != b.Mode || a.BinaryPath != b.BinaryPath || a.Workdir != b.Workdir ||
-		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions
+		a.Sandbox != b.Sandbox || a.DangerouslySkipPermissions != b.DangerouslySkipPermissions ||
+		a.NativeMCPTools != b.NativeMCPTools
 }
 
 var configState = struct {
@@ -418,6 +421,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: mode must be acp or print", lineNo+1)
 			}
 			cfg.Mode = mode
+		case "native_mcp_tools":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: native_mcp_tools must be true or false", lineNo+1)
+			}
+			cfg.NativeMCPTools = parsed
 		case "conv_debug_file":
 			cfg.ConvDebugFile = expandHome(value)
 		case "accounts_dir":

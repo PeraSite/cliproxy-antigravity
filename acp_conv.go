@@ -18,105 +18,228 @@ import (
 // open under a fingerprint of the transcript the client will resend and the next turn continues it.
 
 const (
-	acpConvIdleTTL = 30 * time.Minute
-	acpConvMax     = 256
+	acpConvIdleTTL      = 30 * time.Minute
+	acpConvSuspendedTTL = 15 * time.Minute
+	acpConvMax          = 256
 )
 
 type acpConv struct {
 	client    *acpClient
 	sessionID string
+	bridge    *acpMCPBridge
+	turn      *acpTurn
+	scope     string
+	toolsHash string
+	convKey   string
+	callID    string
 	lastUsed  time.Time
+}
+
+func (c *acpConv) close() {
+	if c == nil {
+		return
+	}
+	if c.turn != nil {
+		c.turn.abort()
+		c.turn = nil
+	}
+	if c.bridge != nil {
+		c.bridge.close()
+		c.bridge = nil
+	}
+	if c.client != nil && c.sessionID != "" {
+		c.client.closeSession(c.sessionID)
+	}
+}
+
+func (c *acpConv) isExpired(now time.Time) bool {
+	if c == nil || c.client == nil || !c.client.alive() {
+		return true
+	}
+	if c.turn != nil {
+		if c.turn.pendingCall == nil || !c.turn.pendingCall.alive() {
+			return true
+		}
+		return now.Sub(c.lastUsed) > acpConvSuspendedTTL
+	}
+	return now.Sub(c.lastUsed) > acpConvIdleTTL
 }
 
 var acpConvs = struct {
 	sync.Mutex
-	m map[string]*acpConv
-}{m: map[string]*acpConv{}}
+	m        map[string]*acpConv
+	byCallID map[string]*acpConv
+}{
+	m:        map[string]*acpConv{},
+	byCallID: map[string]*acpConv{},
+}
+
+func unlinkConvLocked(c *acpConv) {
+	if c == nil {
+		return
+	}
+	if c.convKey != "" && acpConvs.m[c.convKey] == c {
+		delete(acpConvs.m, c.convKey)
+	}
+	if c.callID != "" && acpConvs.byCallID[c.callID] == c {
+		delete(acpConvs.byCallID, c.callID)
+	}
+}
 
 // takeConv removes the conversation stored under key, so two requests never share a live turn.
 func takeConv(key string) *acpConv {
 	acpConvs.Lock()
 	c := acpConvs.m[key]
-	delete(acpConvs.m, key)
+	if c != nil {
+		unlinkConvLocked(c)
+	}
 	acpConvs.Unlock()
-	if c == nil || !c.client.alive() {
+	if c == nil {
+		return nil
+	}
+	if !c.client.alive() {
+		safeGo("closeConv", c.close)
+		return nil
+	}
+	return c
+}
+
+// takeSuspendedConvByCallID recovers a suspended native MCP turn by its unique tool_call_id
+// when a proxy translator altered assistant text formatting enough to miss the primary convKey,
+// while still enforcing exact scope and tool-schema equality. If the matching callID exists
+// under a different scope or updated tool list (e.g. after ToolSearch), it is retired at once
+// so its suspended MCP request and ACP session do not linger.
+func takeSuspendedConvByCallID(callID, scope, tHash string) *acpConv {
+	if callID == "" {
+		return nil
+	}
+	acpConvs.Lock()
+	c := acpConvs.byCallID[callID]
+	if c == nil {
+		acpConvs.Unlock()
+		return nil
+	}
+	unlinkConvLocked(c)
+	acpConvs.Unlock()
+	if c.scope != scope || c.toolsHash != tHash || c.isExpired(time.Now()) {
+		if c.bridge != nil {
+			c.bridge.close()
+		}
+		safeGo("closeConv", c.close)
 		return nil
 	}
 	return c
 }
 
 func putConv(key string, c *acpConv) {
-	c.lastUsed = time.Now()
+	now := time.Now()
+	c.lastUsed = now
+	c.convKey = key
+	if c.turn != nil && c.turn.pendingCall != nil {
+		c.callID = c.turn.pendingCall.call.ID
+	} else {
+		c.callID = ""
+	}
 	var evict []*acpConv
 	acpConvs.Lock()
 	if old := acpConvs.m[key]; old != nil && old != c {
+		unlinkConvLocked(old)
 		evict = append(evict, old)
 	}
 	acpConvs.m[key] = c
-	for k, v := range acpConvs.m {
-		if v != c && (time.Since(v.lastUsed) > acpConvIdleTTL || !v.client.alive()) {
+	if c.callID != "" {
+		if old := acpConvs.byCallID[c.callID]; old != nil && old != c {
+			unlinkConvLocked(old)
+			evict = append(evict, old)
+		}
+		acpConvs.byCallID[c.callID] = c
+	}
+	for _, v := range acpConvs.m {
+		if v != c && v.isExpired(now) {
+			unlinkConvLocked(v)
 			evict = append(evict, v)
-			delete(acpConvs.m, k)
 		}
 	}
 	for len(acpConvs.m) > acpConvMax {
-		oldestKey := ""
 		var oldest *acpConv
-		for k, v := range acpConvs.m {
+		for _, v := range acpConvs.m {
 			if oldest == nil || v.lastUsed.Before(oldest.lastUsed) {
-				oldestKey, oldest = k, v
+				oldest = v
 			}
 		}
-		delete(acpConvs.m, oldestKey)
+		if oldest == nil {
+			break
+		}
+		unlinkConvLocked(oldest)
 		evict = append(evict, oldest)
 	}
 	acpConvs.Unlock()
 	for _, v := range evict {
 		v := v
-		safeGo("closeConv", func() { v.client.closeSession(v.sessionID) })
+		safeGo("closeConv", v.close)
 	}
 }
 
 // restoreConv puts an unused conversation back unless a newer entry already replaced key.
 func restoreConv(key string, c *acpConv) {
 	if c == nil || !c.client.alive() {
+		if c != nil {
+			safeGo("closeConv", c.close)
+		}
 		return
 	}
 	closeUnused := false
 	acpConvs.Lock()
 	if existing := acpConvs.m[key]; existing == nil {
 		c.lastUsed = time.Now()
+		c.convKey = key
 		acpConvs.m[key] = c
+		if c.callID != "" {
+			acpConvs.byCallID[c.callID] = c
+		}
 	} else if existing != c {
 		closeUnused = true
 	}
 	acpConvs.Unlock()
 	if closeUnused {
-		safeGo("closeConv", func() { c.client.closeSession(c.sessionID) })
+		safeGo("closeConv", c.close)
 	}
 }
 
 func dropAllConvs() {
 	acpConvs.Lock()
+	all := make([]*acpConv, 0, len(acpConvs.m))
+	for _, v := range acpConvs.m {
+		all = append(all, v)
+	}
 	acpConvs.m = map[string]*acpConv{}
+	acpConvs.byCallID = map[string]*acpConv{}
 	acpConvs.Unlock()
+	for _, v := range all {
+		v := v
+		safeGo("closeConv", v.close)
+	}
 }
 
 // acpPlan carries the prompts for a request: when a stored session matches the history, only
 // follow is built up front so historical attachment URLs are only fetched on a cache miss/replay.
 type acpPlan struct {
-	full      []acpPromptBlock
-	hasFull   bool
-	follow    []acpPromptBlock
-	reuse     *acpConv
-	scope     string
-	tools     []json.RawMessage
-	messages  []chatMessage
-	chatReq   chatCompletionRequest
-	opts      agyOptions
-	cfg       pluginConfig
-	debug     string
-	mediaRefs []string
+	full            []acpPromptBlock
+	hasFull         bool
+	follow          []acpPromptBlock
+	reuse           *acpConv
+	resumeSuspended bool
+	mcpReply        mcpToolReply
+	useNativeMCP    bool
+	scope           string
+	toolsHash       string
+	tools           []json.RawMessage
+	messages        []chatMessage
+	chatReq         chatCompletionRequest
+	opts            agyOptions
+	cfg             pluginConfig
+	debug           string
+	mediaRefs       []string
 }
 
 func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
@@ -133,6 +256,22 @@ func (p *acpPlan) ensureFull() ([]acpPromptBlock, error) {
 	return p.full, nil
 }
 
+func (p *acpPlan) buildFullForBridge(bridge *acpMCPBridge) ([]acpPromptBlock, error) {
+	if bridge == nil && p.hasFull {
+		return p.full, nil
+	}
+	full, paths, err := buildACPBlocksWithBridge(p.chatReq, p.opts, p.cfg, bridge)
+	if err != nil {
+		return nil, err
+	}
+	p.mediaRefs = append(p.mediaRefs, paths...)
+	if bridge == nil {
+		p.full = full
+		p.hasFull = true
+	}
+	return full, nil
+}
+
 func (p *acpPlan) releaseMedia() {
 	if len(p.mediaRefs) > 0 {
 		releaseMediaRefs(p.mediaRefs)
@@ -144,39 +283,113 @@ func convScope(cfg pluginConfig, opts agyOptions) string {
 	return cfg.AccountHome + "\x00" + cfg.Workdir + "\x00" + opts.NativeModel + "\x00" + opts.ReasoningEffort
 }
 
+func convToolsHash(tools []json.RawMessage, toolChoice any) string {
+	h := sha256.New()
+	for _, t := range tools {
+		h.Write([]byte(canonJSON(t)))
+		h.Write([]byte{0})
+	}
+	if isToolChoiceNone(toolChoice) {
+		h.Write([]byte("choice:none"))
+	} else {
+		h.Write([]byte("choice:active"))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func firstTrailingToolCallID(messages []chatMessage) string {
+	for _, m := range messages {
+		if canonRole(m.Role) == "tool" && strings.TrimSpace(m.ToolCallID) != "" {
+			return strings.TrimSpace(m.ToolCallID)
+		}
+	}
+	return ""
+}
+
+func hasTrailingToolMessage(messages []chatMessage) bool {
+	for _, m := range messages {
+		if canonRole(m.Role) == "tool" {
+			return true
+		}
+	}
+	return false
+}
+
 func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPlan, error) {
 	chatReq, err := decodeChatRequest(req.Payload)
 	if err != nil {
 		return nil, err
 	}
+	useNative := shouldUseNativeMCP(cfg, chatReq)
 	plan := &acpPlan{
-		scope:    convScope(cfg, opts),
-		tools:    chatReq.Tools,
-		messages: chatReq.Messages,
-		chatReq:  chatReq,
-		opts:     opts,
-		cfg:      cfg,
-		debug:    cfg.ConvDebugFile,
+		useNativeMCP: useNative,
+		scope:        convScope(cfg, opts),
+		toolsHash:    convToolsHash(chatReq.Tools, chatReq.ToolChoice),
+		tools:        chatReq.Tools,
+		messages:     chatReq.Messages,
+		chatReq:      chatReq,
+		opts:         opts,
+		cfg:          cfg,
+		debug:        cfg.ConvDebugFile,
 	}
 	last := lastAssistantIndex(chatReq.Messages)
 	if last < 0 || last == len(chatReq.Messages)-1 {
 		convDebug(plan.debug, map[string]any{"event": "lookup", "skip": "no assistant turn", "n": len(chatReq.Messages), "src": req.SourceFormat})
-		if _, err := plan.ensureFull(); err != nil {
-			return nil, err
+		if !useNative {
+			if _, err := plan.ensureFull(); err != nil {
+				return nil, err
+			}
 		}
 		return plan, nil
 	}
+	followMsgs := chatReq.Messages[last+1:]
 	key := convKey(plan.scope, plan.tools, chatReq.Messages[:last+1])
 	conv := takeConv(key)
-	convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "n": len(chatReq.Messages),
+	matchedByCallID := false
+	if conv == nil && useNative {
+		if callID := firstTrailingToolCallID(followMsgs); callID != "" {
+			conv = takeSuspendedConvByCallID(callID, plan.scope, plan.toolsHash)
+			matchedByCallID = conv != nil
+		}
+	}
+	convDebug(plan.debug, map[string]any{"event": "lookup", "key": key[:12], "hit": conv != nil, "by_call_id": matchedByCallID, "suspended": conv != nil && conv.turn != nil, "n": len(chatReq.Messages),
 		"tools": len(chatReq.Tools), "scope": plan.scope, "src": req.SourceFormat, "msgs": describeMessages(chatReq.Messages[:last+1])})
 	if conv != nil {
+		// Case 1: Suspended native MCP tool call waiting for tool_result.
+		if conv.turn != nil {
+			if hasTrailingToolMessage(followMsgs) && conv.turn.pendingCall != nil && conv.turn.pendingCall.alive() && (conv.toolsHash == "" || conv.toolsHash == plan.toolsHash) {
+				plan.reuse = conv
+				plan.resumeSuspended = true
+				plan.mcpReply = buildMCPToolReply(followMsgs, conv.turn.pendingCall.call.ID)
+				return plan, nil
+			}
+			// Stale/expired suspended turn, tool schema changed (e.g. ToolSearch), or user sent
+			// a fresh message instead of tool_result: close the old session and replay cleanly.
+			safeGo("closeConv", conv.close)
+			conv = nil
+		}
+	}
+	if conv != nil {
+		// Case 2: Idle open session from a previous end_turn.
+		// Verify native MCP bridge state matches the current request's tool configuration.
+		if (conv.bridge != nil) != useNative {
+			safeGo("closeConv", conv.close)
+			conv = nil
+		}
+	}
+	if conv != nil {
 		var attachments []acpPromptBlock
-		text, err := buildFollowUpPrompt(chatReq.Messages[last+1:], len(chatReq.Tools) > 0, cfg.Workdir, &attachments)
-		if err == nil && cfg.MaxPromptBytes > 0 && cfg.MaxPromptAction == promptActionError && len(text) > cfg.MaxPromptBytes {
-			releaseMediaRefs(mediaPathsFromBlocks(attachments))
-			log.Printf("cliproxy-antigravity: rejecting oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools), opts.NativeModel)
-			err = promptTooLargeErrorWithContext(len(text), cfg.MaxPromptBytes, len(chatReq.Messages)-(last+1), len(chatReq.Tools))
+		text, err := buildFollowUpPromptFor(followMsgs, len(chatReq.Tools) > 0 && !isToolChoiceNone(chatReq.ToolChoice), conv.bridge != nil, cfg.Workdir, &attachments)
+		if err == nil && cfg.MaxPromptBytes > 0 && len(text) > cfg.MaxPromptBytes {
+			if cfg.MaxPromptAction == promptActionError {
+				releaseMediaRefs(mediaPathsFromBlocks(attachments))
+				log.Printf("cliproxy-antigravity: rejecting oversized acp follow-up prompt (%d bytes > max_prompt_bytes=%d, messages=%d, tools=%d, model=%s)", len(text), cfg.MaxPromptBytes, len(followMsgs), len(chatReq.Tools), opts.NativeModel)
+				err = promptTooLargeErrorWithContext(len(text), cfg.MaxPromptBytes, len(followMsgs), len(chatReq.Tools))
+			} else {
+				origLen := len(text)
+				text = compactFollowUpText(text, cfg.MaxPromptBytes)
+				log.Printf("cliproxy-antigravity: compacted oversized acp follow-up prompt (%d -> %d bytes, limit=%d)", origLen, len(text), cfg.MaxPromptBytes)
+			}
 		}
 		if err == nil {
 			plan.reuse = conv
@@ -187,31 +400,43 @@ func planACP(req rpcExecutorRequest, opts agyOptions, cfg pluginConfig) (*acpPla
 		restoreConv(key, conv)
 		return nil, err
 	}
-	if _, err := plan.ensureFull(); err != nil {
-		return nil, err
+	if !useNative {
+		if _, err := plan.ensureFull(); err != nil {
+			return nil, err
+		}
 	}
 	return plan, nil
 }
 
 // retainConv keeps a finished turn's session for the request that will carry this reply as history.
 func (p *acpPlan) retainConv(conv *acpConv, reply string, toolCalls []openAIToolCall, isToolCall bool) {
+	p.retainConvWithProse(conv, reply, "", toolCalls, isToolCall)
+}
+
+func (p *acpPlan) retainConvWithProse(conv *acpConv, reply, emittedProse string, toolCalls []openAIToolCall, isToolCall bool) {
 	if conv == nil {
 		return
 	}
 	if !isToolCall && strings.TrimSpace(reply) == "" {
-		safeGo("closeConv", func() { conv.client.closeSession(conv.sessionID) })
+		safeGo("closeConv", conv.close)
 		return
 	}
+	conv.scope = p.scope
+	conv.toolsHash = p.toolsHash
 	assistant := chatMessage{Role: "assistant"}
 	if isToolCall {
-		assistant.Content = json.RawMessage("null")
+		if strings.TrimSpace(emittedProse) != "" {
+			assistant.Content, _ = json.Marshal(emittedProse)
+		} else {
+			assistant.Content = json.RawMessage("null")
+		}
 		assistant.ToolCalls, _ = json.Marshal(toolCalls)
 	} else {
 		assistant.Content, _ = json.Marshal(reply)
 	}
 	history := append(append([]chatMessage(nil), p.messages...), assistant)
 	key := convKey(p.scope, p.tools, history)
-	convDebug(p.debug, map[string]any{"event": "store", "key": key[:12], "n": len(history), "tools": len(p.tools),
+	convDebug(p.debug, map[string]any{"event": "store", "key": key[:12], "suspended": conv.turn != nil, "n": len(history), "tools": len(p.tools),
 		"scope": p.scope, "msgs": describeMessages(history)})
 	putConv(key, conv)
 }
@@ -230,6 +455,10 @@ func startsWithSlash(text string) bool {
 }
 
 func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, attachments *[]acpPromptBlock) (string, error) {
+	return buildFollowUpPromptFor(messages, hasTools, false, workdir, attachments)
+}
+
+func buildFollowUpPromptFor(messages []chatMessage, hasTools, useNativeMCP bool, workdir string, attachments *[]acpPromptBlock) (string, error) {
 	if !hasTools && len(messages) == 1 && canonRole(messages[0].Role) == "user" {
 		content, err := messageContent(messages[0].Content, workdir, attachments)
 		if err != nil {
@@ -259,7 +488,11 @@ func buildFollowUpPrompt(messages []chatMessage, hasTools bool, workdir string, 
 		}
 	}
 	if hasTools {
-		b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.]\n")
+		if useNativeMCP {
+			b.WriteString("\n[Client-side tools remain available natively as `mcp_c_*` MCP tools. Always invoke them directly rather than built-in tools or ```tool_calls blocks.]\n")
+		} else {
+			b.WriteString("\n[The client-side tools listed earlier in this conversation are still available. To call one, reply ONLY with a ```tool_calls JSON block as instructed earlier.]\n")
+		}
 	}
 	return b.String(), nil
 }
