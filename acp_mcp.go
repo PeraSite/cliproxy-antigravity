@@ -23,12 +23,17 @@ const (
 	mcpToolPrefix            = "mcp_" + mcpBridgeServerName + "_"
 	mcpInternalReadOmitted   = "_read_omitted_context"
 	mcpMaxToolNameLen        = 56
-	mcpProtocolVersion       = "2024-11-05"
+	mcpProtocolVersion       = "2025-03-26"
 	mcpMaxBodyBytes          = 32 << 20 // 32 MiB max single MCP JSON-RPC payload
 	mcpCallChannelCap        = 32
 	mcpDefaultReadOmittedLim = 12000
 	mcpMaxReadOmittedLim     = 40000
 )
+
+// mcpProgressKeepaliveInterval controls how often long-running suspended MCP tools/call
+// requests emit Streamable HTTP SSE notifications/progress heartbeats to keep agy's MCP
+// client alive while the user's machine runs slow commands. Overridden in unit tests.
+var mcpProgressKeepaliveInterval = 15 * time.Second
 
 type mcpToolDef struct {
 	Name        string         `json:"name"`
@@ -402,6 +407,9 @@ func (s *mcpHTTPServerState) handleToolsCall(w http.ResponseWriter, r *http.Requ
 	var params struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
+		Meta      struct {
+			ProgressToken json.RawMessage `json:"progressToken"`
+		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.Name) == "" {
 		writeMCPJSON(w, map[string]any{
@@ -459,25 +467,85 @@ func (s *mcpHTTPServerState) handleToolsCall(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	select {
-	case reply := <-pending.replyCh:
-		content := reply.Content
-		if len(content) == 0 {
-			content = []map[string]any{{"type": "text", "text": ""}}
+	flusher, canFlush := w.(http.Flusher)
+	hasProgressToken := len(params.Meta.ProgressToken) > 0 && string(params.Meta.ProgressToken) != "null"
+	canSSE := canFlush && hasProgressToken && strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") && mcpProgressKeepaliveInterval > 0
+
+	var ticker *time.Ticker
+	var tickCh <-chan time.Time
+	if canSSE {
+		ticker = time.NewTicker(mcpProgressKeepaliveInterval)
+		defer ticker.Stop()
+		tickCh = ticker.C
+	}
+
+	sseStarted := false
+	progressStep := 0
+	writeSSEEvent := func(payload any) bool {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return false
 		}
-		res := map[string]any{"content": content}
-		if reply.IsError {
-			res["isError"] = true
+		if !sseStarted {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			sseStarted = true
 		}
-		writeMCPJSON(w, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      req.ID,
-			"result":  res,
-		})
-	case <-b.closed:
-		writeMCPJSON(w, mcpCancelError(req.ID, "MCP bridge session closed"))
-	case <-r.Context().Done():
-		return
+		if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", raw); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	for {
+		select {
+		case reply := <-pending.replyCh:
+			content := reply.Content
+			if len(content) == 0 {
+				content = []map[string]any{{"type": "text", "text": ""}}
+			}
+			res := map[string]any{"content": content}
+			if reply.IsError {
+				res["isError"] = true
+			}
+			payload := map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  res,
+			}
+			if sseStarted {
+				writeSSEEvent(payload)
+			} else {
+				writeMCPJSON(w, payload)
+			}
+			return
+		case <-tickCh:
+			progressStep++
+			note := map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "notifications/progress",
+				"params": map[string]any{
+					"progressToken": params.Meta.ProgressToken,
+					"progress":      progressStep,
+					"message":       fmt.Sprintf("client tool %s still running", origName),
+				},
+			}
+			if !writeSSEEvent(note) {
+				return
+			}
+		case <-b.closed:
+			payload := mcpCancelError(req.ID, "MCP bridge session closed")
+			if sseStarted {
+				writeSSEEvent(payload)
+			} else {
+				writeMCPJSON(w, payload)
+			}
+			return
+		case <-r.Context().Done():
+			return
+		}
 	}
 }
 

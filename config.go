@@ -32,6 +32,7 @@ type pluginConfig struct {
 	StreamKeepaliveInterval string
 	Mode                    string
 	NativeMCPTools          bool
+	StreamThinking          bool
 	ConvDebugFile           string
 	// AccountHome is the HOME given to agy for the account selected by CLIProxyAPI.
 	// It comes from the "home" field of the agy auth file, never from the plugin YAML.
@@ -49,6 +50,7 @@ func defaultConfig() pluginConfig {
 		StreamKeepaliveInterval: defaultStreamKeepalive,
 		Mode:                    modePrint,
 		NativeMCPTools:          true,
+		StreamThinking:          true,
 	}
 }
 
@@ -427,6 +429,12 @@ func parsePluginConfig(raw []byte) (pluginConfig, error) {
 				return pluginConfig{}, fmt.Errorf("line %d: native_mcp_tools must be true or false", lineNo+1)
 			}
 			cfg.NativeMCPTools = parsed
+		case "stream_thinking":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return pluginConfig{}, fmt.Errorf("line %d: stream_thinking must be true or false", lineNo+1)
+			}
+			cfg.StreamThinking = parsed
 		case "conv_debug_file":
 			cfg.ConvDebugFile = expandHome(value)
 		case "accounts_dir":

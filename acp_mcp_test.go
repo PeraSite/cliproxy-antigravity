@@ -264,7 +264,30 @@ func TestFakeMCPAgyHelper(t *testing.T) {
 				mcpOutcome := requestPermission(p.SessionID, "mcp_c_Write")
 				logLine("perm:mcp_c_Write:" + mcpOutcome)
 
-				// 2. Stream leading prose before the native tool call.
+				// 2. Emit thought chunk, usage_update, and leading prose before the native tool call.
+				writeOut(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "agent_thought_chunk",
+							"content":       map[string]any{"type": "text", "text": "Planning Write tool call."},
+						},
+					},
+				})
+				writeOut(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          12345,
+							"size":          1048576,
+						},
+					},
+				})
 				writeOut(map[string]any{
 					"jsonrpc": "2.0",
 					"method":  "session/update",
@@ -420,16 +443,26 @@ func TestACPNativeMCPMultiTurnSuspendedAndResumed(t *testing.T) {
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
-				Content   string           `json:"content"`
-				ToolCalls []openAIToolCall `json:"tool_calls"`
+				Content          string           `json:"content"`
+				ReasoningContent string           `json:"reasoning_content"`
+				ToolCalls        []openAIToolCall `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage struct {
+			PromptTokens int `json:"prompt_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(resp1.Payload, &body1); err != nil {
 		t.Fatalf("decode resp1: %v (%s)", err, resp1.Payload)
 	}
 	if len(body1.Choices) != 1 || body1.Choices[0].FinishReason != "tool_calls" {
 		t.Fatalf("unexpected finish_reason in resp1: %s", resp1.Payload)
+	}
+	if body1.Choices[0].Message.ReasoningContent != "Planning Write tool call." {
+		t.Fatalf("expected reasoning_content from agent_thought_chunk, got %q", body1.Choices[0].Message.ReasoningContent)
+	}
+	if body1.Usage.PromptTokens != 12345 {
+		t.Fatalf("expected live usage_update prompt_tokens=12345 on suspended tool turn, got %d", body1.Usage.PromptTokens)
 	}
 	if body1.Choices[0].Message.Content != "Writing script now." {
 		t.Fatalf("expected leading prose to be preserved, got %q", body1.Choices[0].Message.Content)
@@ -614,8 +647,8 @@ func TestACPNativeMCPToolListChangeForcesFreshSession(t *testing.T) {
 func TestACPBudgetCompactsMillionByteReplayPreservingTailAndOmittedLookup(t *testing.T) {
 	// Simulate a 1.1 MB Korean Claude Code conversation replay (like huge HTML mockups in earlier turns)
 	// followed by a short latest user instruction that agy would otherwise silently chop off at ~190KB.
-	hugeHTML := strings.Repeat("<div>에스킷 설정 시안 HTML 미리보기 블록입니다.</div>\n", 8000) // ~512 KB
-	hugeToolResult := strings.Repeat("const settingRow = '계정 및 학교 연동 설정';\n", 12000)    // ~550 KB
+	hugeHTML := strings.Repeat("<div>에스킷 설정 시안 HTML 미리보기 블록입니다.</div>\n", 8000)      // ~512 KB
+	hugeToolResult := strings.Repeat("const settingRow = '계정 및 학교 연동 설정';\n", 12000) // ~550 KB
 
 	mustJSON := func(v any) json.RawMessage {
 		raw, err := json.Marshal(v)
@@ -683,5 +716,79 @@ func TestACPBudgetCompactsMillionByteReplayPreservingTailAndOmittedLookup(t *tes
 	chunk, isErr := bridge.readOmittedContext(json.RawMessage(`{"message_index":4,"offset":0,"limit":500}`))
 	if isErr || !strings.Contains(chunk, "계정 및 학교 연동 설정") {
 		t.Fatalf("readOmittedContext failed: isErr=%v chunk=%q", isErr, chunk)
+	}
+}
+
+func TestMCPProgressSSEKeepalive(t *testing.T) {
+	origInterval := mcpProgressKeepaliveInterval
+	mcpProgressKeepaliveInterval = 25 * time.Millisecond
+	t.Cleanup(func() { mcpProgressKeepaliveInterval = origInterval })
+
+	tools := []json.RawMessage{
+		json.RawMessage(`{"type":"function","function":{"name":"Bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}}`),
+	}
+	bridge, err := newACPMCPBridge(tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.close()
+
+	// Send a slow tools/call with Accept: text/event-stream and progressToken.
+	payload := `{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"_meta":{"progressToken":"tok-99"},"name":"Bash","arguments":{"command":"sleep 1"}}}`
+	req, err := http.NewRequest(http.MethodPost, bridge.url, strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+
+	respCh := make(chan *http.Response, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		respCh <- resp
+	}()
+
+	var pending *mcpPendingCall
+	select {
+	case pending = <-bridge.callCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for MCP tools/call")
+	}
+
+	// Wait long enough for at least 2 progress heartbeats before replying.
+	time.Sleep(85 * time.Millisecond)
+	pending.replyCh <- mcpToolReply{Content: []map[string]any{{"type": "text", "text": "LONG_BUILD_OK"}}}
+
+	var resp *http.Response
+	select {
+	case err := <-errCh:
+		t.Fatalf("HTTP request failed: %v", err)
+	case resp = <-respCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE response")
+	}
+	defer resp.Body.Close()
+
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("expected text/event-stream Content-Type, got %q", ct)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	if count := strings.Count(text, `"method":"notifications/progress"`); count < 2 {
+		t.Fatalf("expected >= 2 notifications/progress heartbeats, got %d:\n%s", count, text)
+	}
+	if !strings.Contains(text, `"progressToken":"tok-99"`) {
+		t.Fatalf("progressToken missing from SSE stream:\n%s", text)
+	}
+	if !strings.Contains(text, `"LONG_BUILD_OK"`) {
+		t.Fatalf("final tool result missing from SSE stream:\n%s", text)
 	}
 }

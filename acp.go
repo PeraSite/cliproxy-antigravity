@@ -58,6 +58,8 @@ type acpUpdate struct {
 	Kind    string
 	Text    string
 	Content json.RawMessage
+	Used    int
+	Size    int
 }
 
 type acpWriteReq struct {
@@ -550,6 +552,8 @@ func (c *acpClient) dispatch(msg acpMessage) {
 			Update    struct {
 				Kind    string          `json:"sessionUpdate"`
 				Content json.RawMessage `json:"content"`
+				Used    int             `json:"used"`
+				Size    int             `json:"size"`
 			} `json:"update"`
 		}
 		if json.Unmarshal(msg.Params, &p) != nil {
@@ -561,7 +565,7 @@ func (c *acpClient) dispatch(msg acpMessage) {
 		if sink == nil {
 			return
 		}
-		u := acpUpdate{Kind: p.Update.Kind, Content: p.Update.Content}
+		u := acpUpdate{Kind: p.Update.Kind, Content: p.Update.Content, Used: p.Update.Used, Size: p.Update.Size}
 		var block struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -964,14 +968,15 @@ func drainACP(limit time.Duration) {
 // suspend mid-turn, return tool_calls to the client, and resume seamlessly when the
 // client sends back tool_result without losing Antigravity's native prompt cache.
 type acpTurn struct {
-	client      *acpClient
-	sessionID   string
-	sink        *acpSink
-	bridge      *acpMCPBridge
-	done        chan acpPromptOutcome
-	cancel      context.CancelFunc
-	pendingCall *mcpPendingCall
-	aborted     atomic.Bool
+	client         *acpClient
+	sessionID      string
+	sink           *acpSink
+	bridge         *acpMCPBridge
+	done           chan acpPromptOutcome
+	cancel         context.CancelFunc
+	pendingCall    *mcpPendingCall
+	lastUsedTokens int
+	aborted        atomic.Bool
 }
 
 func startACPTurn(c *acpClient, sessionID string, bridge *acpMCPBridge, blocks []acpPromptBlock, timeout time.Duration) *acpTurn {
@@ -1015,16 +1020,34 @@ func (t *acpTurn) abort() {
 	}
 }
 
-func (t *acpTurn) drive(reqCtx context.Context, onDelta func(string) error) (agyResult, bool, error, bool) {
+func (t *acpTurn) drive(reqCtx context.Context, onDelta, onThought func(string) error) (agyResult, bool, error, bool) {
 	var text strings.Builder
+	var thought strings.Builder
 	handle := func(items []acpUpdate) error {
 		for _, u := range items {
-			if u.Kind != "agent_message_chunk" || u.Text == "" {
-				continue
-			}
-			text.WriteString(u.Text)
-			if err := onDelta(u.Text); err != nil {
-				return err
+			switch u.Kind {
+			case "usage_update":
+				if u.Used > 0 {
+					t.lastUsedTokens = u.Used
+				}
+			case "agent_thought_chunk":
+				if u.Text == "" {
+					continue
+				}
+				thought.WriteString(u.Text)
+				if onThought != nil {
+					if err := onThought(u.Text); err != nil {
+						return err
+					}
+				}
+			case "agent_message_chunk":
+				if u.Text == "" {
+					continue
+				}
+				text.WriteString(u.Text)
+				if err := onDelta(u.Text); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -1050,10 +1073,20 @@ func (t *acpTurn) drive(reqCtx context.Context, onDelta func(string) error) (agy
 				return agyResult{}, false, errACPClientGone, false
 			}
 			t.pendingCall = pending
+			outEst := estimateTokens(text.String() + pending.call.Function.Arguments)
+			thinkEst := estimateTokens(thought.String())
+			usage := agyUsage{
+				InputTokens:    t.lastUsedTokens,
+				OutputTokens:   outEst + thinkEst,
+				ThinkingTokens: thinkEst,
+				TotalTokens:    t.lastUsedTokens + outEst + thinkEst,
+			}
 			return agyResult{
 				ConversationID:  t.sessionID,
 				Status:          "SUCCESS",
 				Response:        text.String(),
+				Thinking:        thought.String(),
+				Usage:           usage,
 				NativeToolCalls: []openAIToolCall{pending.call},
 			}, true, nil, false
 		case out := <-t.done:
@@ -1085,11 +1118,17 @@ func (t *acpTurn) drive(reqCtx context.Context, onDelta func(string) error) (agy
 			if res.StopReason == "refusal" {
 				return agyResult{}, false, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
 			}
+			usage := acpUsageToAgy(res.Usage)
+			if usage.InputTokens == 0 && t.lastUsedTokens > 0 {
+				usage.InputTokens = t.lastUsedTokens
+				usage.TotalTokens = usage.InputTokens + usage.OutputTokens
+			}
 			return agyResult{
 				ConversationID: t.sessionID,
 				Status:         "SUCCESS",
 				Response:       text.String(),
-				Usage:          acpUsageToAgy(res.Usage),
+				Thinking:       thought.String(),
+				Usage:          usage,
 			}, false, nil, false
 		case <-reqCtx.Done():
 			t.abort()
@@ -1099,7 +1138,7 @@ func (t *acpTurn) drive(reqCtx context.Context, onDelta func(string) error) (agy
 	}
 }
 
-func (t *acpTurn) resume(reqCtx context.Context, reply mcpToolReply, onDelta func(string) error) (agyResult, bool, error, bool) {
+func (t *acpTurn) resume(reqCtx context.Context, reply mcpToolReply, onDelta, onThought func(string) error) (agyResult, bool, error, bool) {
 	if t == nil {
 		return agyResult{}, false, errors.New("no suspended ACP turn to resume"), true
 	}
@@ -1110,12 +1149,13 @@ func (t *acpTurn) resume(reqCtx context.Context, reply mcpToolReply, onDelta fun
 		return agyResult{}, false, errors.New("suspended MCP tool call expired"), true
 	}
 	pending.replyCh <- reply
-	return t.drive(reqCtx, onDelta)
+	return t.drive(reqCtx, onDelta, onThought)
 }
 
-// runACP executes one prompt on the resident agy for cfg's account. onDelta, when set, receives
-// assistant text as it streams; returning an error from it cancels the ACP turn.
-func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, onDelta func(string) error, onPromptStart func(), canRetry func() bool) (agyResult, *acpConv, error) {
+// runACP executes one prompt on the resident agy for cfg's account. onDelta and onThought,
+// when set, receive assistant text and reasoning chunks as they stream; returning an error
+// cancels the ACP turn.
+func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *acpPlan, onDelta, onThought func(string) error, onPromptStart func(), canRetry func() bool) (agyResult, *acpConv, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -1123,12 +1163,19 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 	defer cancel()
 
 	emitted := false
-	wrapped := func(text string) error {
+	wrappedDelta := func(text string) error {
 		emitted = true
 		if onDelta == nil {
 			return nil
 		}
 		return onDelta(text)
+	}
+	var wrappedThought func(string) error
+	if onThought != nil {
+		wrappedThought = func(text string) error {
+			emitted = true
+			return onThought(text)
+		}
 	}
 
 	runFresh := func(allowMCP bool) (agyResult, *acpConv, error, bool) {
@@ -1148,14 +1195,14 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 			}
 			return agyResult{}, nil, bErr, false
 		}
-		result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, bridge, wrapped, onPromptStart, nil)
+		result, conv, err, retryable := runACPOnce(ctx, cfg, opts, blocks, bridge, wrappedDelta, wrappedThought, onPromptStart, nil)
 		if err != nil && bridge != nil && !emitted && (canRetry == nil || canRetry()) && ctx.Err() == nil && isACPNewSessionMCPError(err) {
 			log.Printf("cliproxy-antigravity: agy acp rejected mcpServers, falling back to text tool mode: %v", err)
 			fallbackBlocks, fbErr := plan.buildFullForBridge(nil)
 			if fbErr != nil {
 				return agyResult{}, nil, fbErr, false
 			}
-			return runACPOnce(ctx, cfg, opts, fallbackBlocks, nil, wrapped, onPromptStart, nil)
+			return runACPOnce(ctx, cfg, opts, fallbackBlocks, nil, wrappedDelta, wrappedThought, onPromptStart, nil)
 		}
 		return result, conv, err, retryable
 	}
@@ -1168,9 +1215,9 @@ func runACP(parentCtx context.Context, cfg pluginConfig, opts agyOptions, plan *
 	)
 	switch {
 	case plan.reuse != nil && plan.resumeSuspended:
-		result, conv, err, retryable = resumeACPOnce(ctx, plan.reuse, plan.mcpReply, wrapped, onPromptStart)
+		result, conv, err, retryable = resumeACPOnce(ctx, plan.reuse, plan.mcpReply, wrappedDelta, wrappedThought, onPromptStart)
 	case plan.reuse != nil:
-		result, conv, err, retryable = runACPOnce(ctx, cfg, opts, plan.follow, nil, wrapped, onPromptStart, plan.reuse)
+		result, conv, err, retryable = runACPOnce(ctx, cfg, opts, plan.follow, nil, wrappedDelta, wrappedThought, onPromptStart, plan.reuse)
 	default:
 		result, conv, err, retryable = runFresh(true)
 	}
@@ -1189,7 +1236,7 @@ func sessionGone(err error) bool {
 	return strings.Contains(msg, "session") && (strings.Contains(msg, "not found") || strings.Contains(msg, "unknown") || strings.Contains(msg, "no such"))
 }
 
-func resumeACPOnce(ctx context.Context, reuse *acpConv, reply mcpToolReply, onDelta func(string) error, onPromptStart func()) (agyResult, *acpConv, error, bool) {
+func resumeACPOnce(ctx context.Context, reuse *acpConv, reply mcpToolReply, onDelta, onThought func(string) error, onPromptStart func()) (agyResult, *acpConv, error, bool) {
 	c := reuse.client
 	c.busy.Add(1)
 	defer c.busy.Add(-1)
@@ -1200,7 +1247,7 @@ func resumeACPOnce(ctx context.Context, reuse *acpConv, reply mcpToolReply, onDe
 	if onPromptStart != nil {
 		onPromptStart()
 	}
-	result, suspended, err, retryable := reuse.turn.resume(ctx, reply, onDelta)
+	result, suspended, err, retryable := reuse.turn.resume(ctx, reply, onDelta, onThought)
 	if err != nil {
 		reuse.close()
 		return result, nil, err, retryable
@@ -1214,7 +1261,7 @@ func resumeACPOnce(ctx context.Context, reuse *acpConv, reply mcpToolReply, onDe
 
 // runACPOnce runs one turn on reuse's session, or a fresh one. A successful turn leaves the session
 // open for the caller to retain; retryable=true only when the resident died under the request.
-func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, bridge *acpMCPBridge, onDelta func(string) error, onPromptStart func(), reuse *acpConv) (agyResult, *acpConv, error, bool) {
+func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks []acpPromptBlock, bridge *acpMCPBridge, onDelta, onThought func(string) error, onPromptStart func(), reuse *acpConv) (agyResult, *acpConv, error, bool) {
 	var c *acpClient
 	var sessionID string
 	var activeBridge *acpMCPBridge
@@ -1268,7 +1315,7 @@ func runACPOnce(ctx context.Context, cfg pluginConfig, opts agyOptions, blocks [
 		onPromptStart()
 	}
 	turn := startACPTurn(c, sessionID, activeBridge, blocks, commandTimeout(cfg))
-	result, suspended, err, retryable := turn.drive(ctx, onDelta)
+	result, suspended, err, retryable := turn.drive(ctx, onDelta, onThought)
 	if err != nil {
 		turn.abort()
 		if activeBridge != nil {

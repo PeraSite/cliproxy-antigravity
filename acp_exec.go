@@ -215,9 +215,12 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 	}
 	defer plan.releaseMedia()
 
-	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil)
+	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil, nil)
 	if err != nil {
 		return agyResult{}, err
+	}
+	if !cfg.StreamThinking {
+		result.Thinking = ""
 	}
 	declared := declaredToolNames(req.Payload)
 	var toolCalls []openAIToolCall
@@ -286,6 +289,13 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return out.emit(map[string]any{"content": pending}, nil, nil)
 	}
 
+	var onThought func(string) error
+	if cfg.StreamThinking {
+		onThought = func(delta string) error {
+			return out.emit(map[string]any{"reasoning_content": delta}, nil, nil)
+		}
+	}
+
 	acpCtx, acpCancel := context.WithCancel(context.Background())
 	defer acpCancel()
 	result, conv, err := runACP(
@@ -294,6 +304,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		opts,
 		plan,
 		onDelta,
+		onThought,
 		func() { out.startKeepalive(keepaliveInterval, func(error) { acpCancel() }) },
 		func() bool { return !out.hasSent() },
 	)

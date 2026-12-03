@@ -33,6 +33,7 @@ type agyResult struct {
 	ConversationID  string           `json:"conversation_id"`
 	Status          string           `json:"status"`
 	Response        string           `json:"response"`
+	Thinking        string           `json:"-"`
 	Error           string           `json:"error"`
 	DurationSeconds float64          `json:"duration_seconds"`
 	NumTurns        int              `json:"num_turns"`

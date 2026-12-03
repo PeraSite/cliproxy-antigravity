@@ -1114,6 +1114,9 @@ func makeChatCompletion(requestedModel string, declared []string, result agyResu
 			"content": result.Response,
 		}
 	}
+	if strings.TrimSpace(result.Thinking) != "" {
+		message["reasoning_content"] = result.Thinking
+	}
 
 	payload := map[string]any{
 		"id":      newCompletionID(),
