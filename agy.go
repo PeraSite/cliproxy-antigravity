@@ -909,7 +909,9 @@ func supportsEffort(model string) bool {
 		return true
 	}
 	if strings.HasPrefix(lower, "claude-") {
-		return false
+		// Claude 5.x models exposed by agy (e.g. claude-opus-5-5, claude-sonnet-5-5) support
+		// -low/-medium/-high variants; older 4.x models reject --effort.
+		return strings.Contains(lower, "-5-") || strings.HasSuffix(lower, "-5")
 	}
 	// agy rejects --effort for the orchestrator models ("--effort is not supported").
 	if strings.HasPrefix(lower, "gemini-pro-orchestrator") {
@@ -1415,7 +1417,7 @@ func executeNonStream(req rpcExecutorRequest) (executorResponse, error) {
 		run.cleanup()
 	}
 	if err != nil {
-		return executorResponse{}, err
+		return executorResponse{}, enrichQuotaError(cfg, opts.NativeModel, err)
 	}
 	run.session.NativeID = nonEmpty(result.ConversationID, run.session.NativeID)
 	result.ConversationID = run.session.clientID()
@@ -1602,12 +1604,12 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 		return
 	}
 	if streamError != "" {
-		out.closeError(classifyAgyError(errors.New(streamError), stderr.String()))
+		out.closeError(enrichQuotaError(cfg, opts.NativeModel, classifyAgyError(errors.New(streamError), stderr.String())))
 		return
 	}
 	if terminal == nil {
 		if waitErr != nil {
-			out.closeError(classifyAgyError(waitErr, stderr.String()))
+			out.closeError(enrichQuotaError(cfg, opts.NativeModel, classifyAgyError(waitErr, stderr.String())))
 		} else {
 			out.closeError(pError("invalid_upstream_response", "agy stream ended without a result event", http.StatusBadGateway))
 		}
@@ -1615,11 +1617,11 @@ func executeStream(req rpcExecutorRequest, run agyExecution) {
 	}
 	if !strings.EqualFold(terminal.Status, "SUCCESS") {
 		msg := nonEmpty(terminal.Error, "Antigravity CLI ended with status "+terminal.Status)
-		out.closeError(classifyAgyError(errors.New(msg), stderr.String()))
+		out.closeError(enrichQuotaError(cfg, opts.NativeModel, classifyAgyError(errors.New(msg), stderr.String())))
 		return
 	}
 	if waitErr != nil {
-		out.closeError(classifyAgyError(waitErr, stderr.String()))
+		out.closeError(enrichQuotaError(cfg, opts.NativeModel, classifyAgyError(waitErr, stderr.String())))
 		return
 	}
 

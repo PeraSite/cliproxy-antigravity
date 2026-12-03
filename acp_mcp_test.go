@@ -816,9 +816,11 @@ func TestEnrichQuotaErrorAttachesClaudeResetFormatAndRetryAfter(t *testing.T) {
 	t.Cleanup(invalidateLimits)
 
 	zero := 0.0
-	resetAt := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Minute)
+	resetAt := time.Now().UTC().Add(3*time.Hour + 15*time.Minute).Truncate(time.Second)
+	calls := 0
 	origFetch := fetchLimitsFunc
 	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
+		calls++
 		return agyLimits{
 			Groups: []agyLimitGroup{{
 				Name:        "Gemini models",
@@ -835,15 +837,51 @@ func TestEnrichQuotaErrorAttachesClaudeResetFormatAndRetryAfter(t *testing.T) {
 	t.Cleanup(func() { fetchLimitsFunc = origFetch })
 
 	cfg := defaultConfig()
-	if _, _, err := currentLimits(cfg); err != nil {
-		t.Fatal(err)
-	}
+	// Cold cache: enrichQuotaError must trigger a live refresh instead of returning bare 429.
 	bare := pRetryableError("agy_rate_limit", "RESOURCE_EXHAUSTED", http.StatusTooManyRequests)
 	got := asPluginError(enrichQuotaError(cfg, "gemini-4-neon", bare))
-	if got.HTTPStatus != http.StatusTooManyRequests || got.RetryAfterSeconds < 10000 {
-		t.Fatalf("expected enriched 429 with ~3h retry-after, got %+v", got)
+	if calls == 0 {
+		t.Fatalf("expected enrichQuotaError to fetch limits on cold cache")
+	}
+	if got.HTTPStatus != http.StatusTooManyRequests || got.RetryAfterSeconds < 11000 {
+		t.Fatalf("expected enriched 429 with ~3h15m retry-after, got %+v", got)
 	}
 	if !strings.Contains(got.Message, "You've hit your limit · resets ") || !strings.Contains(got.Message, "(UTC)") {
 		t.Fatalf("expected Claude-compatible reset format in message, got %q", got.Message)
+	}
+	// T3 Code ClaudeAdapterV2.ts regex: /\(reset after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)/
+	if !strings.Contains(got.Message, "(reset after 3h1") || !strings.HasSuffix(got.Message, "s)") {
+		t.Fatalf("expected T3 Code (reset after XhYmZs) suffix in message, got %q", got.Message)
+	}
+}
+
+func TestACPModelChoiceEffortFallbacksAndClaude5Effort(t *testing.T) {
+	models := acpModelSet{
+		Variants: []acpModelOption{
+			{ID: "gemini-4-neon-low"},
+			{ID: "gemini-4-neon-medium"},
+			{ID: "gemini-4-neon-high"},
+			{ID: "gemini-4-neon-xhigh"},
+			{ID: "gemini-4-carbon-low"},
+			{ID: "gemini-4-carbon-high"},
+			{ID: "claude-opus-5-5-low"},
+			{ID: "claude-opus-5-5-high"},
+			{ID: "claude-sonnet-5-5-low"},
+		},
+	}
+	if got := acpModelChoice(agyOptions{NativeModel: "gemini-4-neon", ReasoningEffort: "max"}, models); got != "gemini-4-neon-xhigh" {
+		t.Fatalf("expected max -> xhigh fallback, got %q", got)
+	}
+	if got := acpModelChoice(agyOptions{NativeModel: "gemini-4-carbon", ReasoningEffort: "xhigh"}, models); got != "gemini-4-carbon-high" {
+		t.Fatalf("expected xhigh -> high fallback, got %q", got)
+	}
+	if !supportsEffort("agy/claude-opus-5-5") || !supportsEffort("agy/claude-sonnet-5-5") {
+		t.Fatalf("expected Claude 5.x models to support reasoning effort")
+	}
+	if supportsEffort("agy/claude-sonnet-4-6") {
+		t.Fatalf("expected Claude 4.x models to keep supportsEffort=false")
+	}
+	if got := acpModelChoice(agyOptions{NativeModel: "claude-opus-5-5", ReasoningEffort: "high"}, models); got != "claude-opus-5-5-high" {
+		t.Fatalf("expected claude-opus-5-5-high, got %q", got)
 	}
 }

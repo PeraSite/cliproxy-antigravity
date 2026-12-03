@@ -298,17 +298,39 @@ func formatClaudeResetTime(reset, now time.Time) string {
 	return timePart + " (UTC)"
 }
 
+// formatResetAfterDuration formats a positive duration as "XhYmZs" / "YmZs" / "Zs"
+// using only hours, minutes, and seconds so T3 Code's gatewayCooldownResetAt regex
+// /\(reset after (?:(\d+)h ?)?(?:(\d+)m ?)?(?:(\d+)s)?\)/ parses it cleanly.
+func formatResetAfterDuration(d time.Duration) string {
+	secs := int64(math.Ceil(d.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	h := secs / 3600
+	m := (secs % 3600) / 60
+	s := secs % 60
+	switch {
+	case h > 0:
+		return fmt.Sprintf("%dh%dm%ds", h, m, s)
+	case m > 0:
+		return fmt.Sprintf("%dm%ds", m, s)
+	default:
+		return fmt.Sprintf("%ds", s)
+	}
+}
+
 func formatQuotaLimitError(bucket agyLimitBucket, groupName string, now time.Time) *pluginError {
 	detail := fmt.Sprintf("Antigravity %s limit for %s is exhausted", nonEmpty(bucket.Window, bucket.ID), groupName)
 	retryAfter := 0
 	msg := detail
 	if reset, ok := bucket.resetAt(); ok && reset.After(now) {
-		retryAfter = int(math.Ceil(reset.Sub(now).Seconds()))
-		msg = fmt.Sprintf("You've hit your limit · resets %s (%s; resets at %s, in %s)",
+		remaining := reset.Sub(now)
+		retryAfter = int(math.Ceil(remaining.Seconds()))
+		msg = fmt.Sprintf("You've hit your limit · resets %s (%s; resets at %s) (reset after %s)",
 			formatClaudeResetTime(reset, now),
 			detail,
 			reset.UTC().Format(time.RFC3339),
-			reset.Sub(now).Round(time.Minute),
+			formatResetAfterDuration(remaining),
 		)
 	}
 	return &pluginError{
@@ -320,8 +342,20 @@ func formatQuotaLimitError(bucket agyLimitBucket, groupName string, now time.Tim
 	}
 }
 
-// enrichQuotaError attaches accurate RetryAfterSeconds and reset time phrasing to
-// upstream 429 / quota errors when limits tracking knows the bucket's reset timestamp.
+// peekCachedLimits returns the currently cached limits without spawning a background refresh.
+func peekCachedLimits(cfg pluginConfig) *agyLimits {
+	c := limitsCacheFor(cfg)
+	c.Lock()
+	defer c.Unlock()
+	if c.binaryPath != cfg.BinaryPath {
+		return nil
+	}
+	return c.limits
+}
+
+// enrichQuotaError attaches accurate RetryAfterSeconds and T3-Code-compatible
+// "(reset after XhYmZs)" phrasing to upstream 429 / quota errors when limits tracking
+// knows (or can freshly fetch) the bucket's reset timestamp.
 func enrichQuotaError(cfg pluginConfig, nativeModel string, err error) error {
 	if err == nil || !cfg.LimitsTracking {
 		return err
@@ -330,18 +364,34 @@ func enrichQuotaError(cfg pluginConfig, nativeModel string, err error) error {
 	if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusTooManyRequests {
 		return err
 	}
-	if pe.RetryAfterSeconds > 0 && strings.Contains(pe.Message, "resets ") {
-		return err
-	}
-	limits := cachedLimits(cfg)
-	if limits == nil {
-		return err
-	}
-	group := limits.groupForModel(nativeModel)
-	if group == nil {
+	if pe.RetryAfterSeconds > 0 && strings.Contains(pe.Message, "(reset after ") {
 		return err
 	}
 	now := time.Now()
+	limits := peekCachedLimits(cfg)
+	group := limits.groupForModel(nativeModel)
+	hasExhausted := false
+	if group != nil {
+		for i := range group.Buckets {
+			if group.Buckets[i].exhausted(now) {
+				hasExhausted = true
+				break
+			}
+		}
+	}
+	// If limits aren't cached yet (e.g. fresh restart) or still show non-zero quota
+	// from before this 429, refresh synchronously once so we get the real reset_time.
+	if limits == nil || !hasExhausted {
+		markAccountLimitsStale(cfg)
+		if fresh, _, fetchErr := currentLimits(cfg); fetchErr == nil && fresh != nil {
+			limits = fresh
+			group = limits.groupForModel(nativeModel)
+			now = time.Now()
+		}
+	}
+	if group == nil {
+		return err
+	}
 	var chosen *agyLimitBucket
 	for i := range group.Buckets {
 		b := &group.Buckets[i]

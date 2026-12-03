@@ -906,8 +906,10 @@ func acpModelChoice(opts agyOptions, models acpModelSet) string {
 	if effort != "" && extractEffortSuffix(native) == "" {
 		candidates := []string{native + "-" + effort}
 		switch effort {
+		case "max":
+			candidates = append(candidates, native+"-xhigh", native+"-x-high", native+"-extra-high", native+"-high")
 		case "xhigh":
-			candidates = append(candidates, native+"-x-high", native+"-extra-high")
+			candidates = append(candidates, native+"-x-high", native+"-extra-high", native+"-high")
 		case "medium":
 			candidates = append(candidates, native+"-med")
 		}
