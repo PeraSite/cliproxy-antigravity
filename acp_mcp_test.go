@@ -354,7 +354,9 @@ func TestFakeMCPAgyHelper(t *testing.T) {
 					"id":      msg.ID,
 					"result": map[string]any{
 						"stopReason": "end_turn",
-						"usage":      map[string]any{"inputTokens": 100, "outputTokens": 25, "cachedReadTokens": 80},
+						// Simulate agy's cumulative multi-step sum (e.g. 9.6M tokens across 96 steps)
+						// while usage_update reported the real 12,345-token context size.
+						"usage": map[string]any{"inputTokens": 4800000, "outputTokens": 95000, "cachedReadTokens": 4800000},
 					},
 				})
 
@@ -549,12 +551,28 @@ func TestACPNativeMCPMultiTurnSuspendedAndResumed(t *testing.T) {
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
+		Usage struct {
+			PromptTokens        int `json:"prompt_tokens"`
+			CompletionTokens    int `json:"completion_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(resp3.Payload, &body3); err != nil {
 		t.Fatalf("decode resp3: %v", err)
 	}
 	if body3.Choices[0].FinishReason != "stop" || body3.Choices[0].Message.Content != "All done!" {
 		t.Fatalf("unexpected final response: %s", resp3.Payload)
+	}
+	if body3.Usage.PromptTokens != 12345 {
+		t.Fatalf("expected end_turn prompt_tokens clamped to live usage_update=12345 (not cumulative 9.6M), got %d", body3.Usage.PromptTokens)
+	}
+	if body3.Usage.PromptTokensDetails.CachedTokens > body3.Usage.PromptTokens {
+		t.Fatalf("cached_tokens (%d) must not exceed prompt_tokens (%d)", body3.Usage.PromptTokensDetails.CachedTokens, body3.Usage.PromptTokens)
+	}
+	if body3.Usage.CompletionTokens >= 1000 {
+		t.Fatalf("expected final-step completion_tokens (not cumulative 95000), got %d", body3.Usage.CompletionTokens)
 	}
 
 	// Inspect helper log to verify:
@@ -790,5 +808,42 @@ func TestMCPProgressSSEKeepalive(t *testing.T) {
 	}
 	if !strings.Contains(text, `"LONG_BUILD_OK"`) {
 		t.Fatalf("final tool result missing from SSE stream:\n%s", text)
+	}
+}
+
+func TestEnrichQuotaErrorAttachesClaudeResetFormatAndRetryAfter(t *testing.T) {
+	invalidateLimits()
+	t.Cleanup(invalidateLimits)
+
+	zero := 0.0
+	resetAt := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Minute)
+	origFetch := fetchLimitsFunc
+	fetchLimitsFunc = func(pluginConfig) (agyLimits, error) {
+		return agyLimits{
+			Groups: []agyLimitGroup{{
+				Name:        "Gemini models",
+				Description: "Models within this group: Gemini 4 Neon",
+				Buckets: []agyLimitBucket{{
+					ID:                "5h",
+					Window:            "5-hour",
+					RemainingFraction: &zero,
+					ResetTime:         resetAt.Format(time.RFC3339),
+				}},
+			}},
+		}, nil
+	}
+	t.Cleanup(func() { fetchLimitsFunc = origFetch })
+
+	cfg := defaultConfig()
+	if _, _, err := currentLimits(cfg); err != nil {
+		t.Fatal(err)
+	}
+	bare := pRetryableError("agy_rate_limit", "RESOURCE_EXHAUSTED", http.StatusTooManyRequests)
+	got := asPluginError(enrichQuotaError(cfg, "gemini-4-neon", bare))
+	if got.HTTPStatus != http.StatusTooManyRequests || got.RetryAfterSeconds < 10000 {
+		t.Fatalf("expected enriched 429 with ~3h retry-after, got %+v", got)
+	}
+	if !strings.Contains(got.Message, "You've hit your limit · resets ") || !strings.Contains(got.Message, "(UTC)") {
+		t.Fatalf("expected Claude-compatible reset format in message, got %q", got.Message)
 	}
 }

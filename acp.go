@@ -976,6 +976,7 @@ type acpTurn struct {
 	cancel         context.CancelFunc
 	pendingCall    *mcpPendingCall
 	lastUsedTokens int
+	toolSteps      int
 	aborted        atomic.Bool
 }
 
@@ -1073,6 +1074,7 @@ func (t *acpTurn) drive(reqCtx context.Context, onDelta, onThought func(string) 
 				return agyResult{}, false, errACPClientGone, false
 			}
 			t.pendingCall = pending
+			t.toolSteps++
 			outEst := estimateTokens(text.String() + pending.call.Function.Arguments)
 			thinkEst := estimateTokens(thought.String())
 			usage := agyUsage{
@@ -1119,8 +1121,29 @@ func (t *acpTurn) drive(reqCtx context.Context, onDelta, onThought func(string) 
 				return agyResult{}, false, pError("agy_refusal", "Antigravity refused the request", http.StatusBadRequest), false
 			}
 			usage := acpUsageToAgy(res.Usage)
-			if usage.InputTokens == 0 && t.lastUsedTokens > 0 {
+			// agy's session/prompt result.usage sums tokens across every internal tool-loop
+			// step in that turn (e.g. 96 steps x 100k = 9.6M). Clients like Claude Code /
+			// T3 Code interpret prompt_tokens of the latest response as the current context
+			// window occupancy, so prefer usage_update.used whenever multi-step accumulation
+			// occurred (or when final inputTokens is missing).
+			if t.lastUsedTokens > 0 && (t.toolSteps > 0 || usage.InputTokens == 0 || usage.InputTokens > t.lastUsedTokens*2) {
+				rawInput := usage.InputTokens
 				usage.InputTokens = t.lastUsedTokens
+				if rawInput > 0 && usage.CacheReadTokens > 0 {
+					scaledCache := int(int64(usage.CacheReadTokens) * int64(t.lastUsedTokens) / int64(rawInput))
+					if scaledCache > usage.InputTokens {
+						scaledCache = usage.InputTokens
+					}
+					usage.CacheReadTokens = scaledCache
+				} else if usage.CacheReadTokens > usage.InputTokens {
+					usage.CacheReadTokens = usage.InputTokens
+				}
+				if t.toolSteps > 0 {
+					outEst := estimateTokens(text.String())
+					thinkEst := estimateTokens(thought.String())
+					usage.OutputTokens = outEst + thinkEst
+					usage.ThinkingTokens = thinkEst
+				}
 				usage.TotalTokens = usage.InputTokens + usage.OutputTokens
 			}
 			return agyResult{

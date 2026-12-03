@@ -217,7 +217,7 @@ func executeNonStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptio
 
 	result, conv, err := runACP(context.Background(), cfg, opts, plan, nil, nil, nil, nil)
 	if err != nil {
-		return agyResult{}, err
+		return agyResult{}, enrichQuotaError(cfg, opts.NativeModel, err)
 	}
 	if !cfg.StreamThinking {
 		result.Thinking = ""
@@ -320,7 +320,7 @@ func executeStreamACP(req rpcExecutorRequest, cfg pluginConfig, opts agyOptions)
 		return
 	}
 	if err != nil {
-		out.closeError(err)
+		out.closeError(enrichQuotaError(cfg, opts.NativeModel, err))
 		return
 	}
 

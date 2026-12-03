@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -274,6 +275,104 @@ func cachedLimits(cfg pluginConfig) *agyLimits {
 	return c.limits
 }
 
+// formatClaudeResetTime formats a reset timestamp in the phrasing Claude Code / T3 Code
+// recognizes for rate-limit banners (e.g. "3pm (UTC)", "3:30pm (UTC)", or "Dec 5, 3pm (UTC)").
+func formatClaudeResetTime(reset, now time.Time) string {
+	u := reset.UTC()
+	hour := u.Hour()
+	ampm := "am"
+	if hour >= 12 {
+		ampm = "pm"
+	}
+	h12 := hour % 12
+	if h12 == 0 {
+		h12 = 12
+	}
+	timePart := fmt.Sprintf("%d%s", h12, ampm)
+	if u.Minute() != 0 {
+		timePart = fmt.Sprintf("%d:%02d%s", h12, u.Minute(), ampm)
+	}
+	if u.Sub(now) >= 24*time.Hour {
+		return fmt.Sprintf("%s %d, %s (UTC)", u.Month().String()[:3], u.Day(), timePart)
+	}
+	return timePart + " (UTC)"
+}
+
+func formatQuotaLimitError(bucket agyLimitBucket, groupName string, now time.Time) *pluginError {
+	detail := fmt.Sprintf("Antigravity %s limit for %s is exhausted", nonEmpty(bucket.Window, bucket.ID), groupName)
+	retryAfter := 0
+	msg := detail
+	if reset, ok := bucket.resetAt(); ok && reset.After(now) {
+		retryAfter = int(math.Ceil(reset.Sub(now).Seconds()))
+		msg = fmt.Sprintf("You've hit your limit · resets %s (%s; resets at %s, in %s)",
+			formatClaudeResetTime(reset, now),
+			detail,
+			reset.UTC().Format(time.RFC3339),
+			reset.Sub(now).Round(time.Minute),
+		)
+	}
+	return &pluginError{
+		Code:              "agy_quota_exhausted",
+		Message:           msg,
+		HTTPStatus:        http.StatusTooManyRequests,
+		Retryable:         true,
+		RetryAfterSeconds: retryAfter,
+	}
+}
+
+// enrichQuotaError attaches accurate RetryAfterSeconds and reset time phrasing to
+// upstream 429 / quota errors when limits tracking knows the bucket's reset timestamp.
+func enrichQuotaError(cfg pluginConfig, nativeModel string, err error) error {
+	if err == nil || !cfg.LimitsTracking {
+		return err
+	}
+	var pe *pluginError
+	if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusTooManyRequests {
+		return err
+	}
+	if pe.RetryAfterSeconds > 0 && strings.Contains(pe.Message, "resets ") {
+		return err
+	}
+	limits := cachedLimits(cfg)
+	if limits == nil {
+		return err
+	}
+	group := limits.groupForModel(nativeModel)
+	if group == nil {
+		return err
+	}
+	now := time.Now()
+	var chosen *agyLimitBucket
+	for i := range group.Buckets {
+		b := &group.Buckets[i]
+		if b.exhausted(now) {
+			chosen = b
+			break
+		}
+	}
+	if chosen == nil {
+		// Pick the soonest future reset in this model's group (typically the 5h window).
+		var soonest time.Time
+		for i := range group.Buckets {
+			b := &group.Buckets[i]
+			if reset, ok := b.resetAt(); ok && reset.After(now) {
+				if chosen == nil || reset.Before(soonest) {
+					chosen = b
+					soonest = reset
+				}
+			}
+		}
+	}
+	if chosen == nil {
+		return err
+	}
+	enriched := formatQuotaLimitError(*chosen, group.Name, now)
+	if enriched.RetryAfterSeconds > 0 {
+		return enriched
+	}
+	return err
+}
+
 // checkModelLimits rejects a request up front when the model's quota group is known to be exhausted.
 func checkModelLimits(cfg pluginConfig, nativeModel string) error {
 	if !cfg.LimitsTracking || !cfg.EnforceLimits {
@@ -288,13 +387,7 @@ func checkModelLimits(cfg pluginConfig, nativeModel string) error {
 		if !b.exhausted(now) {
 			continue
 		}
-		msg := fmt.Sprintf("Antigravity %s limit for %s is exhausted", nonEmpty(b.Window, b.ID), group.Name)
-		retryAfter := 0
-		if reset, ok := b.resetAt(); ok {
-			msg += fmt.Sprintf("; resets at %s (in %s)", reset.UTC().Format(time.RFC3339), reset.Sub(now).Round(time.Minute))
-			retryAfter = int(math.Ceil(reset.Sub(now).Seconds()))
-		}
-		return &pluginError{Code: "agy_quota_exhausted", Message: msg, HTTPStatus: http.StatusTooManyRequests, Retryable: true, RetryAfterSeconds: retryAfter}
+		return formatQuotaLimitError(b, group.Name, now)
 	}
 	return nil
 }
